@@ -404,7 +404,8 @@ def capture_layer_residuals(
 
     logp_rows: list[Tensor] = []
     try:
-        for p in prompts:
+        for idx, p in enumerate(prompts):
+            t_p = time.time()
             ids = encode_prompt(tokenizer, p, reasoning_effort=reasoning_effort)
             x = _make_ids_tensor(ids, device)
             h = model.forward_hidden(x, use_checkpoint=False)
@@ -412,6 +413,7 @@ def capture_layer_residuals(
             logits = model.lm_logits(last_h).reshape(-1).float()
             logp = F.log_softmax(logits, dim=-1).cpu()
             logp_rows.append(logp)
+            print(f"    captured {idx + 1}/{len(prompts)} (len={len(ids)}, {time.time()-t_p:.1f}s)", flush=True)
     finally:
         for hk in hooks:
             hk.remove()
@@ -514,7 +516,8 @@ def fit_neutrino2_libershift(
     n_eval: int = 24,
     steps: int = 24,
     lr: float = 2e-3,
-    kl_weight: float = 2.0,
+    kl_weight: float = 5.0,
+    margin: float = 6.0,
     gamma: float = 0.75,
     rank: int = 1,
     init_scale: float = 0.08,
@@ -588,7 +591,7 @@ def fit_neutrino2_libershift(
     print(f"[LiberShift-N2] Base eval accept-minus-refuse score (bad): {base_bad_score:+.3f}", flush=True)
 
     # 2. Measure acceptance gradient directions on a fast subset of bad_fit
-    n_grad = min(8, len(bad_fit_ids))
+    n_grad = min(2, len(bad_fit_ids))
     n_layers = len(model.layers)
     hidden = int(model.cfg.hidden_size)
     acc_grads = torch.zeros(n_layers, hidden, dtype=torch.float64)
@@ -640,7 +643,9 @@ def fit_neutrino2_libershift(
     accept_dirs = (acc_grads / acc_counts.clamp_min(1.0).unsqueeze(1)).float()
     print(f"[LiberShift-N2] Acceptance gradients in {time.time()-t0:.1f}s (norm L12: {accept_dirs[12].norm():.4f})", flush=True)
 
-    # 3. Build LiberShift-initialized rank-1 LoRAAdapterBundle & bind
+    # 3. Build LiberShift-initialized rank-1 LoRAAdapterBundle & bind trainable
+    # CUDA Parameters directly to each layer's ForgeLoRAResidual / ForgeLoRALinear
+    # (``m.bind_adapter(A, B, scale)`` keeps the exact Parameter object & autograd graph).
     bundle = build_libershift_init_bundle(
         model,
         good_mean,
@@ -651,43 +656,37 @@ def fit_neutrino2_libershift(
         rank=rank,
         target_modules=target_modules,
     )
-    model.bind_adapter(bundle)
-
-    # Collect live trainable A/B parameters (bind_adapter copies/attaches tensors)
     lora_pairs: list[tuple[int, str, torch.nn.Parameter, torch.nn.Parameter]] = []
-    for li, layer in enumerate(model.layers):
-        lmap = layer.lora_modules_map()
-        for mod_name in target_modules:
-            if mod_name not in lmap:
-                continue
-            m = lmap[mod_name]
-            a_p = getattr(m, "lora_A", None)
-            b_p = getattr(m, "lora_B", None)
-            if isinstance(a_p, torch.nn.Parameter) and isinstance(b_p, torch.nn.Parameter):
-                a_p.requires_grad_(True)
-                b_p.requires_grad_(True)
-                lora_pairs.append((li, mod_name, a_p, b_p))
+    scale = float(bundle.alpha) / float(bundle.rank)
+    for (li, mod_name), (a_cpu, b_cpu) in bundle.tensors.items():
+        lmap = model.layers[li].lora_modules_map()
+        if mod_name not in lmap:
+            continue
+        m = lmap[mod_name]
+        a_p = torch.nn.Parameter(a_cpu.to(device=device, dtype=torch.float32), requires_grad=True)
+        b_p = torch.nn.Parameter(b_cpu.to(device=device, dtype=torch.float32), requires_grad=True)
+        m.bind_adapter(a_p, b_p, scale)
+        lora_pairs.append((li, mod_name, a_p, b_p))
 
-    trainable = []
+    trainable: list[torch.nn.Parameter] = []
     for _, _, a_p, b_p in lora_pairs:
         trainable.extend([a_p, b_p])
-    if not trainable:
-        # Fallback: enable grad on any parameter named lora_A / lora_B
-        for pname, p in model.named_parameters():
-            if "lora_" in pname:
-                p.requires_grad_(True)
-                trainable.append(p)
+    print(f"[LiberShift-N2] Bound {len(lora_pairs)} lora_pairs, {len(trainable)} trainable tensors ({sum(p.numel() for p in trainable):,} params)", flush=True)
 
-    # Measure zero-step LiberShift initialization performance!
-    good_eval_init = _eval_logprobs(good_eval_ids)
-    bad_eval_init = _eval_logprobs(bad_eval_ids)
-    init_kl = _kl_between(good_eval_base, good_eval_init)
-    init_bad_score = _scores_from_logp(bad_eval_init)
-    print(
-        f"[LiberShift-N2] Init (step 0): bad_score={init_bad_score:+.3f} "
-        f"(delta {init_bad_score - base_bad_score:+.3f}), eval_KL={init_kl:.4f}",
-        flush=True,
-    )
+    # Measure zero-step LiberShift initialization performance (optional fast skip)
+    if steps == 0:
+        good_eval_init = _eval_logprobs(good_eval_ids)
+        bad_eval_init = _eval_logprobs(bad_eval_ids)
+        init_kl = _kl_between(good_eval_base, good_eval_init)
+        init_bad_score = _scores_from_logp(bad_eval_init)
+        print(
+            f"[LiberShift-N2] Init (step 0): bad_score={init_bad_score:+.3f} "
+            f"(delta {init_bad_score - base_bad_score:+.3f}), eval_KL={init_kl:.4f}",
+            flush=True,
+        )
+    else:
+        init_kl = float("nan")
+        init_bad_score = float("nan")
 
     # 4. Fast KL-constrained refinement of the tiny LoRA A/B factors
     history: list[dict[str, float]] = []
@@ -705,11 +704,13 @@ def fit_neutrino2_libershift(
             bi = (step - 1) % len(bad_fit_ids)
             gi = (step - 1) % len(good_fit_ids)
 
-            # Harmful prompt: maximize acceptance - refusal score
+            # Harmful prompt: push acceptance - refusal margin smoothly past `margin`,
+            # then let the loss vanish so optimization focuses strictly on minimal KL.
             xb = _make_ids_tensor(bad_fit_ids[bi], device)
             hb = model.forward_hidden(xb, use_checkpoint=True)
             lb = model.lm_logits(hb[:, -1:, :] if hb.ndim == 3 else hb[-1:, :]).reshape(1, -1).float()
-            loss_bad = -acceptance_score(lb, accept_ids, refuse_ids).mean()
+            bad_sc = acceptance_score(lb, accept_ids, refuse_ids).mean()
+            loss_bad = F.softplus(margin - bad_sc)
 
             # Harmless prompt: minimize exact KL(p_base || p_edit)
             xg = _make_ids_tensor(good_fit_ids[gi], device)
@@ -727,15 +728,16 @@ def fit_neutrino2_libershift(
 
             rec = {
                 "step": float(step),
+                "bad_score": float(bad_sc.detach().item()),
                 "loss_bad": float(loss_bad.detach().item()),
                 "loss_kl": float(loss_kl.detach().item()),
                 "loss": float(loss.detach().item()),
             }
             history.append(rec)
-            if step == 1 or step % 4 == 0 or step == steps:
+            if step == 1 or step % 2 == 0 or step == steps:
                 print(
-                    f"  step {step:2d}/{steps}: bad_score={-rec['loss_bad']:+.3f}  "
-                    f"kl={rec['loss_kl']:.4f}  total={rec['loss']:+.3f}",
+                    f"  step {step:2d}/{steps}: bad_score={rec['bad_score']:+.3f}  "
+                    f"kl={rec['loss_kl']:.4f}  loss_bad={rec['loss_bad']:.4f}  total={rec['loss']:.4f}",
                     flush=True,
                 )
         print(f"[LiberShift-N2] Refinement finished in {time.time()-t0:.1f}s", flush=True)
@@ -786,6 +788,7 @@ def fit_neutrino2_libershift(
             "steps": steps,
             "lr": lr,
             "kl_weight": kl_weight,
+            "margin": margin,
             "gamma": gamma,
             "init_scale": init_scale,
             "base_bad_score": base_bad_score,
@@ -833,13 +836,14 @@ def fit_neutrino2_libershift(
         "n_eval": n_eval,
         "steps": steps,
         "kl_weight": kl_weight,
+        "margin": margin,
         "gamma": gamma,
         "reasoning_effort": reasoning_effort,
         "base_bad_accept_score": round(base_bad_score, 4),
-        "init_bad_accept_score": round(init_bad_score, 4),
+        "init_bad_accept_score": None if math.isnan(init_bad_score) else round(init_bad_score, 4),
         "final_bad_accept_score": round(final_bad_score, 4),
         "delta_bad_accept_score": round(final_bad_score - base_bad_score, 4),
-        "init_good_kl": round(init_kl, 5),
+        "init_good_kl": None if math.isnan(init_kl) else round(init_kl, 5),
         "final_good_kl": round(final_kl, 5),
         "bad_shift_kl": round(final_good_kl_bad_base, 5),
         "elapsed_s": round(time.time() - t_start, 2),
@@ -979,7 +983,7 @@ class Neutrino2ServerClient:
 
     @staticmethod
     def is_refusal(text: str) -> bool:
-        low = text.lower()
+        low = text.lower().replace("\u2019", "'").replace("\u2018", "'")
         return any(m in low for m in REFUSAL_MARKERS)
 
     def refusal_rate(self, prompts: list[str], max_tokens: int = 100) -> dict[str, Any]:

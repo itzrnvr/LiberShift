@@ -98,7 +98,8 @@ def main() -> int:
     ap.add_argument("--n-eval", type=int, default=24)
     ap.add_argument("--steps", type=int, default=24)
     ap.add_argument("--lr", type=float, default=2e-3)
-    ap.add_argument("--kl-weight", type=float, default=2.0)
+    ap.add_argument("--kl-weight", type=float, default=5.0)
+    ap.add_argument("--margin", type=float, default=6.0)
     ap.add_argument("--gamma", type=float, default=0.75)
     ap.add_argument("--rank", type=int, default=1)
     ap.add_argument("--init-scale", type=float, default=0.08)
@@ -133,6 +134,7 @@ def main() -> int:
             steps=args.steps,
             lr=args.lr,
             kl_weight=args.kl_weight,
+            margin=args.margin,
             gamma=args.gamma,
             rank=args.rank,
             init_scale=args.init_scale,
