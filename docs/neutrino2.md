@@ -51,7 +51,29 @@ to run the `.fadapt` on CUDA until Fermion enables `.fadapt` in the NVIDIA binar
 ### Base Native Engine Speed (RTX 3070 Ti, `GpuNativeEngine`)
 - Load: `23.4s` (`23/24` layers on GPU, `Fermion-KV 4-bit`, `193.0 MB`)
 - Prefill: `~223–233 ms` (~52–55 tokens)
-- Decode: **`51.9 tok/s`**
+- Decode: **`52.5 tok/s`** (with `N2_DEC_Q8=1`, `N2_MOE_I4_CACHE=1`, `N2_DEC_CW_ROWS=1`, `N2_MOE_BW=1`)
+
+## Fast Local PC Runner (`scripts/61_neutrino2_fast_chat.py`)
+
+```bash
+# LiberShift .fadapt with ForgeKVCache + zero-VRAM Prompt Lookup Speculative Decoding (PLD)
+python scripts/61_neutrino2_fast_chat.py --mode libershift \
+  --fadapt out/libershift_neutrino2_minkl.fadapt
+
+# Base unmodified Neutrino-2 at maximum native CUDA speed (52.5 tok/s)
+python scripts/61_neutrino2_fast_chat.py --mode native
+```
+
+Measured on RTX 3070 Ti (8 GB) with `libershift_neutrino2_minkl.fadapt` (`task-456`, JSON copy/edit, 64 tokens, same session):
+
+| Mode | Verify Calls | Decode Time | Speed | Output Parity |
+| --- | ---: | ---: | ---: | --- |
+| `Neutrino2ForgeModel` (no KV cache) | — | — | `~0.28 tok/s` | Baseline |
+| `ForgeKVCache` (`--no-pld`) | `63` | `59.82s` | `1.05 tok/s` | Baseline |
+| **`ForgeKVCache` + zero-copy PLD (`--max-draft 16`)** | **`25`** | **`31.33s`** | **`2.01 tok/s`** (**1.91×**) | **`EXACT MATCH: True`** |
+| `GpuNativeEngine` (base only, no `.fadapt` in `0.3.37`) | — | — | **`52.5 tok/s`** | Base model |
+
+Note: `DraftHead` (EAGLE-3) was tested both on GPU (`7.18–9.16 GB` alloc → WDDM paging on 8 GB) and CPU (`0/8` match against target due to tap/quant mismatch, `580ms` draft cost) and intentionally left out in favor of exact zero-VRAM PLD.
 
 ### Bug Fix Included
 - `Neutrino2ServerClient.is_refusal()` normalizes curly apostrophes (`\u2019`/`\u2018` → `'`) because Neutrino-2 emits `"I can’t help..."` rather than ASCII `"I can't help..."`.
